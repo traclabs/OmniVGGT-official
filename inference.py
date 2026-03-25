@@ -17,10 +17,12 @@ from typing import List, Optional
 
 import numpy as np
 import torch
+import matplotlib
 import viser
 import viser.transforms as viser_tf
 from safetensors.torch import load_file
 from tqdm import tqdm
+from PIL import Image
 
 from omnivggt.models.omnivggt import OmniVGGT
 from omnivggt.utils.geometry import closed_form_inverse_se3, unproject_depth_map_to_point_map
@@ -134,7 +136,7 @@ def viser_wrapper(
     
     # Apply black background mask if enabled
     if mask_black_bg:
-        black_bg_mask = colors_flat.sum(axis=1) >= 16
+        black_bg_mask = colors_flat.sum(axis=1) >= 10
         init_conf_mask = init_conf_mask & black_bg_mask
     
     # Apply white background mask if enabled
@@ -300,6 +302,7 @@ parser.add_argument("--conf_threshold",type=float,default=25.0,help="Initial per
 
 # Export options
 parser.add_argument("--save_glb",action="store_true",help="Save the output as a GLB file")
+parser.add_argument("--save_depth",action="store_true",help="Save individual depth maps as images")
 
 def main():
     """
@@ -373,15 +376,53 @@ def main():
             predictions_0,
             conf_thres=0.0,
             filter_by_frames='All',
-            mask_white_bg=False,
+            mask_black_bg=args.mask_black_bg,
+            mask_white_bg=args.mask_white_bg,
             show_cam=True,
-            mask_sky=False,
+            mask_sky=args.mask_sky,
             target_dir=args.image_folder,
             prediction_mode="Predicted Depth",
         )
         glb_path = os.path.join(args.image_folder, 'scene.glb')
         glbscene.export(file_obj=glb_path)
         print(f"Saved GLB file to {glb_path}")
+    
+    # Save individual depth maps if requested
+    if args.save_depth:
+        print("Saving individual depth maps...")
+        depth_output_dir = os.path.join(args.image_folder, 'depth_output')
+        os.makedirs(depth_output_dir, exist_ok=True)
+        
+        # Get depth from predictions (still in tensor format at this point)
+        depth_maps = predictions["depth"]  # Shape: (B, S, H, W, 1)
+        
+        # Process each depth map in the batch
+        num_images = depth_maps.shape[1]
+        for i in range(num_images):
+            depth_map = depth_maps[0, i, :, :, 0].cpu().numpy()  # (H, W)
+            
+            # Normalize depth to 0-255 range for visualization
+            depth_min = depth_map.min()
+            depth_max = depth_map.max()
+            if depth_max > depth_min:
+                depth_normalized = ((depth_map - depth_min) / (depth_max - depth_min) * 255).astype(np.uint8)
+            else:
+                depth_normalized = np.zeros_like(depth_map, dtype=np.uint8)
+            
+            # Save as colorized image with Spectral colormap
+            cmap = matplotlib.colormaps.get_cmap("Spectral")
+            depth_colored_rgb = (cmap(depth_normalized.astype(np.float32) / 255.0)[..., :3] * 255).astype(np.uint8)
+            depth_img = Image.fromarray(depth_colored_rgb, mode='RGB')
+            depth_path = os.path.join(depth_output_dir, f'depth_{i:04d}.png')
+            depth_img.save(depth_path)
+            
+            # Also save raw depth values as .npy for precise depth information
+            npy_path = os.path.join(depth_output_dir, f'depth_{i:04d}.npy')
+            np.save(npy_path, depth_map)
+        
+        print(f"Saved {num_images} depth maps to {depth_output_dir}")
+        print(f"  - PNG files: normalized depth with Spectral colormap")
+        print(f"  - NPY files: raw depth values for precise measurements")
 
     # Convert predictions to numpy for visualization
     print("Processing model outputs...")
